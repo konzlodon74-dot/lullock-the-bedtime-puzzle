@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lullock — the bedtime puzzle</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1026;overflow:hidden;font-family:Georgia,'Times New Roman',serif;color:#e8e4f5}
+  #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block}
+  #veil{position:fixed;inset:0;background:#04060f;opacity:0;pointer-events:none;transition:opacity 3s ease}
+  #hud{position:fixed;left:0;right:0;top:6vh;text-align:center;pointer-events:none}
+  #title{font-size:clamp(28px,5vw,52px);letter-spacing:.35em;font-weight:400;margin:0;color:#f2ecff}
+  #sub{margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-style:italic;color:#b9b2d9}
+  #hint{position:fixed;left:0;right:0;bottom:6vh;text-align:center;font-size:15px;font-style:italic;color:#9d96c4;pointer-events:none}
+  #breath{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column}
+  #breathText{font-size:clamp(20px,3.4vw,34px);font-style:italic;letter-spacing:.12em;color:#dcd6f2;margin-top:26px}
+  #end{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;text-align:center}
+  #end h2{font-weight:400;letter-spacing:.25em;font-size:clamp(22px,3.6vw,36px);margin:0 0 14px}
+  #end p{font-style:italic;color:#a79fd0;font-size:16px;margin:0}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" width="900" height="900"></canvas></div>
+<div id="veil"></div>
+<div id="hud"><h1 id="title">LULLOCK</h1><div id="sub">the bedtime puzzle that dims you to sleep</div></div>
+<div id="breath"><canvas id="bc" width="420" height="420"></canvas><div id="breathText">breathe in…</div></div>
+<div id="end"><h2>goodnight</h2><p>the light is resting now. sleep well.</p></div>
+<div id="hint">drag a ring, or use ← → to turn it · ↑ ↓ choose a ring</div>
+<script>
+(function(){
+'use strict';
+// ---- seeded rng (deterministic for ?seed= and screenshot states) ----
+var params = new URLSearchParams(location.search);
+var seed = parseInt(params.get('seed')||'7',10) || 7;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+var rnd = mulberry32(seed);
+
+// ---- puzzle model: concentric rings, each with one gap ----
+// The light lives at the center. When every gap lines up with the
+// lantern beam (pointing up), the light reaches the edge and the
+// session settles into breathing.
+var RING_COUNT = 5;
+var rings = [];
+for (var i=0;i<RING_COUNT;i++){
+  rings.push({
+    radius: 90 + i*62,
+    width: 34,
+    angle: (rnd()*Math.PI*2),
+    target: -Math.PI/2,          // gaps align pointing up
+    spin: 0.00035 + rnd()*0.0002, // gentle drift, radians per ms-ish
+    hue: 252 - i*10,
+    aligned: false
+  });
+}
+var selected = 0;
+var alignedCount = 0;
+var dim = 0;            // 0 bright .. 1 fully dimmed
+var phase = 'play';     // play | breathing | end
+var breathStart = 0;
+
+// screenshot states: deterministic static frames
+var shot = params.get('shot');
+if (shot==='start'){ rings.forEach(function(r){r.angle=r.target+2.4;}); }
+if (shot==='play'){ rings.forEach(function(r,k){ r.angle = k<3 ? r.target : r.target+1.6; r.aligned = k<3; }); alignedCount=3; dim=0.55; }
+if (shot==='end'){ phase='breathing'; }
+
+// ---- audio: a soft pad that quiets as rings align ----
+var actx=null, padGain=null, padOsc=[];
+function startAudio(){
+  if (actx || shot) return;
+  try{
+    actx = new (window.AudioContext||window.webkitAudioContext)();
+    padGain = actx.createGain(); padGain.gain.value = 0.05;
+    var lp = actx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=520;
+    padGain.connect(lp); lp.connect(actx.destination);
+    [196, 246.94, 293.66].forEach(function(f){
+      var o=actx.createOscillator(); o.type='sine'; o.frequency.value=f; o.connect(padGain); o.start(); padOsc.push(o);
+    });
+  }catch(e){ actx=null; }
+}
+function setQuiet(level){ // level 0..1 -> gain fades toward near-silence
+  if (padGain) padGain.gain.setTargetAtTime(0.05*(1-level)+0.004, actx.currentTime, 1.2);
+}
+
+// ---- input: slow by design. drag turns a ring; keys nudge gently ----
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var dragging=false, lastAng=0;
+function pointerAngle(e){
+  var r=cv.getBoundingClientRect();
+  return Math.atan2(e.clientY-(r.top+r.height/2), e.clientX-(r.left+r.width/2));
+}
+function ringAt(e){
+  var r=cv.getBoundingClientRect();
+  var dx=e.clientX-(r.left+r.width/2), dy=e.clientY-(r.top+r.height/2);
+  var d=Math.sqrt(dx*dx+dy*dy)*(900/r.width);
+  var best=selected, bd=1e9;
+  rings.forEach(function(rg,k){ var dd=Math.abs(d-rg.radius); if(dd<bd){bd=dd;best=k;} });
+  return best;
+}
+cv.addEventListener('pointerdown',function(e){ startAudio(); dragging=true; selected=ringAt(e); lastAng=pointerAngle(e); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove',function(e){
+  if(!dragging) return;
+  var a=pointerAngle(e), d=a-lastAng; lastAng=a;
+  rings[selected].angle += d*0.6; // deliberately unhurried
+});
+cv.addEventListener('pointerup',function(){ dragging=false; });
+window.addEventListener('keydown',function(e){
+  startAudio();
+  if(e.key==='ArrowLeft') rings[selected].angle -= 0.06;
+  if(e.key==='ArrowRight') rings[selected].angle += 0.06;
+  if(e.key==='ArrowUp') selected = Math.min(RING_COUNT-1, selected+1);
+  if(e.key==='ArrowDown') selected = Math.max(0, selected-1);
+});
+
+// ---- drawing ----
+var veil = document.getElementById('veil');
+function angDiff(a,b){ var d=(a-b)%(Math.PI*2); if(d>Math.PI)d-=Math.PI*2; if(d<-Math.PI)d+=Math.PI*2; return d; }
+function draw(){
+  var W=900,H=900,cx=W/2,cy=H/2;
+  ctx.clearRect(0,0,W,H);
+  var bright = 1-dim;
+  // soft night gradient
+  var g=ctx.createRadialGradient(cx,cy,40,cx,cy,460);
+  g.addColorStop(0,'rgba(58,48,110,'+(0.85*bright+0.1)+')');
+  g.addColorStop(1,'rgba(11,16,38,1)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // stars
+  ctx.fillStyle='rgba(230,225,255,'+(0.5*bright)+')';
+  var sr=mulberry32(42);
+  for(var s=0;s<70;s++){ var sx=sr()*W, sy=sr()*H, ss=sr()*1.6+0.4; ctx.fillRect(sx,sy,ss,ss); }
+  // rings with gaps
+  rings.forEach(function(r,k){
+    var gapHalf=0.34;
+    ctx.beginPath();
+    ctx.arc(cx,cy,r.radius, r.angle+gapHalf, r.angle+Math.PI*2-gapHalf);
+    ctx.strokeStyle='hsla('+r.hue+',55%,'+(62*bright+18)+'%,'+(0.55+0.45*bright)+')';
+    ctx.lineWidth=r.width; ctx.lineCap='round';
+    ctx.stroke();
+    if(k===selected && phase==='play'){
+      ctx.beginPath(); ctx.arc(cx,cy,r.radius+r.width/2+7,0,Math.PI*2);
+      ctx.strokeStyle='rgba(240,235,255,0.35)'; ctx.lineWidth=1.5; ctx.stroke();
+    }
+    // gap marker glow when near alignment
+    var near = 1-Math.min(1,Math.abs(angDiff(r.angle,r.target))/0.6);
+    if(near>0){
+      var gx=cx+Math.cos(r.angle)*r.radius, gy=cy+Math.sin(r.angle)*r.radius;
+      var gg=ctx.createRadialGradient(gx,gy,2,gx,gy,46);
+      gg.addColorStop(0,'rgba(255,236,180,'+(0.8*near*bright)+')'); gg.addColorStop(1,'rgba(255,236,180,0)');
+      ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(gx,gy,46,0,Math.PI*2); ctx.fill();
+    }
+  });
+  // light path through aligned gaps
+  var beam=rings.filter(function(r){return r.aligned;}).length;
+  if(beam>0){
+    ctx.save();
+    ctx.strokeStyle='rgba(255,240,190,'+(0.10+0.5*bright*(beam/RING_COUNT))+')';
+    ctx.lineWidth=10; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(cx,cy-30); ctx.lineTo(cx,cy-rings[beam-1].radius-30); ctx.stroke();
+    ctx.restore();
+  }
+  // a small crescent moon keeping watch in the corner
+  ctx.save();
+  ctx.fillStyle='rgba(246,240,210,'+(0.75*bright)+')';
+  ctx.beginPath(); ctx.arc(798,96,26,0,Math.PI*2); ctx.fill();
+  ctx.globalCompositeOperation='destination-out';
+  ctx.beginPath(); ctx.arc(812,88,22,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  // the lantern heart
+  var hg=ctx.createRadialGradient(cx,cy,2,cx,cy,60);
+  hg.addColorStop(0,'rgba(255,244,200,'+(0.95*bright)+')'); hg.addColorStop(1,'rgba(255,244,200,0)');
+  ctx.fillStyle=hg; ctx.beginPath(); ctx.arc(cx,cy,60,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(255,250,225,'+bright+')';
+  ctx.beginPath(); ctx.arc(cx,cy,13,0,Math.PI*2); ctx.fill();
+  veil.style.opacity = String(dim*0.55);
+}
+
+// ---- breathing cue ----
+var bc=document.getElementById('bc'), bctx=bc.getContext('2d');
+var breathText=document.getElementById('breathText');
+var BREATH_MS=5200, BREATHS=4;
+function drawBreath(now){
+  var t=(now-breathStart)/BREATH_MS;
+  if(t>=BREATHS){ phase='end'; document.getElementById('breath').style.display='none'; document.getElementById('end').style.display='flex'; setQuiet(1); return; }
+  var cyc=t%1, inhaling=cyc<0.5;
+  var k=inhaling? cyc*2 : 2-cyc*2;
+  var ease=k*k*(3-2*k);
+  var rad=60+ease*110;
+  bctx.clearRect(0,0,420,420);
+  var g=bctx.createRadialGradient(210,210,10,210,210,rad+40);
+  g.addColorStop(0,'rgba(255,244,200,0.9)'); g.addColorStop(0.7,'rgba(200,190,240,0.35)'); g.addColorStop(1,'rgba(200,190,240,0)');
+  bctx.fillStyle=g; bctx.beginPath(); bctx.arc(210,210,rad+40,0,Math.PI*2); bctx.fill();
+  breathText.textContent = inhaling ? 'breathe in…' : 'breathe out…';
+}
+
+// ---- main loop ----
+var last=performance.now();
+function frame(now){
+  var dt=Math.min(50, now-last); last=now;
+  if(phase==='play' && !shot){
+    rings.forEach(function(r){ r.angle += r.spin*dt*0.06; }); // the piece turns, slowly, on its own
+  }
+  // alignment bookkeeping
+  var count=0;
+  rings.forEach(function(r){
+    r.aligned = Math.abs(angDiff(r.angle,r.target)) < 0.16;
+    if(r.aligned) count++;
+  });
+  if(phase==='play'){
+    alignedCount=count;
+    var targetDim = count/RING_COUNT;
+    dim += (targetDim-dim)*0.004*dt; // scene dims gradually, never snaps
+    setQuiet(dim);
+    if(count===RING_COUNT && !shot){
+      phase='breathing'; breathStart=now;
+      document.getElementById('stage').style.display='none';
+      document.getElementById('hud').style.display='none';
+      document.getElementById('hint').style.display='none';
+      document.getElementById('breath').style.display='flex';
+    }
+  }
+  if(phase==='breathing'){
+    if(shot==='end'){ breathStart=now-2600; }
+    drawBreath(now);
+  } else if(phase==='play'){
+    draw();
+  }
+  requestAnimationFrame(frame);
+}
+if(shot==='end'){
+  document.getElementById('stage').style.display='none';
+  document.getElementById('hud').style.display='none';
+  document.getElementById('hint').style.display='none';
+  document.getElementById('breath').style.display='flex';
+  veil.style.opacity='0.5';
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
